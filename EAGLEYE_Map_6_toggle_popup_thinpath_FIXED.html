@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>EAGLEYE Command Center</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Leaflet CSS for Map -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+    <!-- Leaflet JS -->
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+    
+    <style>
+        #map { height: 100%; width: 100%; z-index: 1; }
+        .log-container { 
+            max-height: 200px; 
+            overflow-y: auto; 
+            overflow-x: auto;
+            white-space: nowrap; /* 패킷 한 줄로 표시 */
+            font-family: 'Courier New', Courier, monospace; 
+        }
+        .custom-emoji-icon {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            background: transparent;
+            border: none;
+        }
+        /* 로그창 스크롤바 꾸미기 */
+        .log-container::-webkit-scrollbar { height: 8px; width: 8px; }
+        .log-container::-webkit-scrollbar-track { background: #1f2937; }
+        .log-container::-webkit-scrollbar-thumb { background: #4b5563; border-radius: 4px; }
+    </style>
+</head>
+<body class="bg-gray-900 text-white h-screen flex flex-col">
+
+    <!-- Header / Controls -->
+    <header class="bg-gray-800 p-4 shadow-md flex justify-between items-center z-10">
+        <div>
+            <h1 class="text-2xl font-bold text-blue-400">🦅 EAGLEYE Command Center</h1>
+            <p class="text-sm text-gray-400">Web Serial API & Real-time Tracking</p>
+        </div>
+        <div class="flex gap-4 items-center">
+            <button id="myLocationBtn" class="bg-yellow-600 hover:bg-yellow-500 text-white font-bold py-2 px-4 rounded shadow-lg transition duration-200">
+                내 위치 (my_rider) 🏇
+            </button>
+            <span id="statusIndicator" class="px-3 py-1 rounded-full bg-red-900 text-red-300 text-sm font-semibold border border-red-500">
+                Disconnected
+            </span>
+            <button id="connectBtn" class="bg-blue-600 hover:bg-blue-500 text-white font-bold py-2 px-6 rounded shadow-lg transition duration-200">
+                시리얼 포트 연결 🔌
+            </button>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-1 flex flex-col lg:flex-row relative">
+        <!-- Map Area -->
+        <div class="flex-1 relative border-r border-gray-700">
+            <div id="map"></div>
+        </div>
+
+        <!-- Sidebar / Logs (폭 30% 증가: 기존 w-96(384px) -> w-[500px]) -->
+        <div class="w-full lg:w-[500px] bg-gray-800 flex flex-col shadow-inner shrink-0">
+            <div class="p-4 border-b border-gray-700 bg-gray-900">
+                <h2 class="text-lg font-bold text-gray-200 mb-2">📡 실시간 패킷 로그</h2>
+                <div id="logArea" class="log-container text-xs text-green-400 bg-black p-3 rounded border border-gray-700">
+                    대기 중... 시리얼 포트를 연결해 주세요.<br>
+                </div>
+            </div>
+            
+            <div class="p-4 flex-1 overflow-y-auto">
+                <h2 class="text-lg font-bold text-gray-200 mb-2">🎯 수신된 단말기 현황</h2>
+                <ul id="deviceList" class="space-y-2 text-sm">
+                    <!-- Devices will be added here -->
+                </ul>
+            </div>
+        </div>
+    </main>
+
+    <script>
+        // --- 1. Map Initialization (몽골 기본 좌표) ---
+        const map = L.map('map').setView([47.8808, 107.4495], 16);
+        // 위성 지도 (Esri World Imagery)
+        L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+            attribution: 'Tiles &copy; Esri &mdash; Source: Esri, i-cubed, USDA, USGS, AEX, GeoEye, Getmapping, Aerogrid, IGN, IGP, UPR-EGP, and the GIS User Community',
+            maxNativeZoom: 19, // 타일 원본 최대 줌
+            maxZoom: 22        // 디지털 오버줌 허용 (더 확대 가능하도록!)
+        }).addTo(map);
+
+        const markers = {};
+        const devices = {};
+        const historyLines = {}; // 궤적 표시를 위한 선분 객체 저장소
+
+        // 아이콘 종류 정의 (로컬 이미지 파일 경로)
+        const iconOptions = {
+            'horse1.png': '🐴 몽골말 1 (horse1)',
+            'icon.png': '👤 기본 (icon.png)',
+            'horse2.png': '🐴 몽골말 2 (horse2)',
+            'horse3.png': '🐴 몽골말 3 (horse3)',
+            'horse5.png': '🐴 몽골말 4 (horse5)',
+            'horse6.png': '🐴 몽골말 5 (horse6)',
+            'horse7.png': '🐴 몽골말 6 (horse7)'
+        };
+
+        // 이미지 커스텀 마커 생성 함수 (현재 크기에서 150% 확대: 20px -> 30px)
+        function getCustomIcon(imageFile) {
+            return L.divIcon({
+                className: 'custom-image-icon',
+                html: `<img src="./${imageFile}" style="width: 30px; height: auto; filter: drop-shadow(1px 2px 3px rgba(0,0,0,0.5));" alt="icon" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=\\'http://www.w3.org/2000/svg\\' width=\\'30\\' height=\\'30\\'><circle cx=\\'15\\' cy=\\'15\\' r=\\'10\\' fill=\\'red\\'/></svg>';" />`,
+                iconSize: [30, 30],
+                iconAnchor: [15, 15],
+                popupAnchor: [0, -15]
+            });
+        }
+
+        // --- 2. Web Serial API Logic ---
+        let port;
+        let reader;
+        let keepReading = true;
+
+        const connectBtn = document.getElementById('connectBtn');
+        const statusIndicator = document.getElementById('statusIndicator');
+        const logArea = document.getElementById('logArea');
+        const deviceList = document.getElementById('deviceList');
+
+        async function connectSerial() {
+            if (port) {
+                keepReading = false;
+                if (reader) await reader.cancel();
+                await port.close();
+                port = null;
+                updateStatus(false);
+                return;
+            }
+
+            try {
+                port = await navigator.serial.requestPort();
+                await port.open({ baudRate: 115200 });
+                updateStatus(true);
+                keepReading = true;
+                readLoop();
+            } catch (error) {
+                console.error("Serial connection error:", error);
+                logMsg(`[ERROR] 연결 실패: ${error.message}`, 'text-red-500');
+            }
+        }
+
+        async function readLoop() {
+            const textDecoder = new TextDecoderStream();
+            const readableStreamClosed = port.readable.pipeTo(textDecoder.writable);
+            reader = textDecoder.readable.getReader();
+            let buffer = '';
+
+            try {
+                while (keepReading) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    
+                    buffer += value;
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop();
+
+                    for (const line of lines) {
+                        const cleanLine = line.trim();
+                        if (cleanLine) processLine(cleanLine);
+                    }
+                }
+            } catch (error) {
+                console.error("Read error:", error);
+                logMsg(`[ERROR] 읽기 오류: ${error.message}`, 'text-red-500');
+            } finally {
+                reader.releaseLock();
+                updateStatus(false);
+            }
+        }
+
+        // --- 3. Data Processing ---
+        function processLine(line) {
+            logMsg(line, 'text-green-400');
+
+            const regex = /\[(DIR|RPT)\]\s*([^,]+),([0-9.-]+),([0-9.-]+),([^,]+),([^,]+),([^,]+),([^,]+),([^➔\s]+)/;
+            const match = line.match(regex);
+
+            if (match) {
+                const type = match[1]; // DIR or RPT
+                const id = match[2];
+                const lat = parseFloat(match[3]);
+                const lng = parseFloat(match[4]);
+                
+                if (lat !== 0 && lng !== 0) {
+                    updateMap(id, lat, lng, type);
+                }
+            }
+        }
+
+        function updateMap(id, lat, lng, type) {
+            const latLng = [lat, lng];
+            
+            // 기기 데이터 초기화 및 업데이트
+            if (!devices[id]) {
+                const defaultIcon = 'horse1.png'; // 기본 아이콘을 1번 말로 변경
+                devices[id] = { 
+                    name: id, // 편집 가능한 이름
+                    lat, lng, type, 
+                    time: new Date().toLocaleTimeString(), 
+                    icon: defaultIcon,
+                    history: [latLng], // 동선 저장을 위한 배열
+                    lastRxTime: Date.now(),
+                    txGapMs: 0
+                };
+            } else {
+                const now = Date.now();
+                const prev = devices[id].lastRxTime || now;
+                devices[id].txGapMs = Math.max(0, now - prev);
+                devices[id].lastRxTime = now;
+
+                devices[id].lat = lat;
+                devices[id].lng = lng;
+                devices[id].time = new Date().toLocaleTimeString();
+                devices[id].history.push(latLng); // 새 좌표를 동선에 추가
+            }
+
+            const currentIcon = getCustomIcon(devices[id].icon);
+
+            // 마커 업데이트
+            if (markers[id]) {
+                markers[id].setLatLng(latLng);
+                markers[id].setIcon(currentIcon);
+                // 팝업 내용 갱신
+                markers[id].getPopup().setContent(`<b class="text-gray-900">${devices[id].name}</b><br><span class="text-gray-600">ID: ${id} | Type: ${type}</span>`);
+                
+                // 만약 현재 동선(빨간줄)이 켜져있다면, 새 좌표도 선에 반영
+                if (historyLines[id]) {
+                    historyLines[id].setLatLngs(devices[id].history);
+                }
+            } else {
+                const marker = L.marker(latLng, { icon: currentIcon }).addTo(map);
+                marker.bindPopup(`<b class="text-gray-900">${devices[id].name}</b><br><span class="text-gray-600">ID: ${id} | Type: ${type}</span>`);
+                
+                // 마커 클릭 시 지난 동선(빨간줄) 토글
+                marker.on('click', () => {
+                    marker.openPopup();
+                    if (historyLines[id]) {
+                        map.removeLayer(historyLines[id]);
+                        delete historyLines[id];
+                    } else {
+                        historyLines[id] = L.polyline(devices[id].history, {
+                            color: 'red',
+                            weight: 0.6,
+                            opacity: 0.8,
+                            // dashArray removed for solid line
+                        }).addTo(map);
+                    }
+                });
+
+                markers[id] = marker;
+            }
+
+            map.panTo(latLng);
+            renderDeviceList();
+        }
+
+        // --- 4. UI Updates ---
+        function updateStatus(connected) {
+            if (connected) {
+                statusIndicator.textContent = "Connected";
+                statusIndicator.className = "px-3 py-1 rounded-full bg-green-900 text-green-300 text-sm font-semibold border border-green-500";
+                connectBtn.textContent = "연결 해제 🔌";
+                connectBtn.classList.replace('bg-blue-600', 'bg-red-600');
+                connectBtn.classList.replace('hover:bg-blue-500', 'hover:bg-red-500');
+            } else {
+                statusIndicator.textContent = "Disconnected";
+                statusIndicator.className = "px-3 py-1 rounded-full bg-red-900 text-red-300 text-sm font-semibold border border-red-500";
+                connectBtn.textContent = "시리얼 포트 연결 🔌";
+                connectBtn.classList.replace('bg-red-600', 'bg-blue-600');
+                connectBtn.classList.replace('hover:bg-red-500', 'hover:bg-blue-500');
+            }
+        }
+
+        function logMsg(msg, colorClass) {
+            const p = document.createElement('div');
+            p.className = colorClass;
+            p.textContent = msg;
+            logArea.appendChild(p);
+            logArea.scrollTop = logArea.scrollHeight;
+        }
+
+        function formatGap(ms) {
+            const totalSec = Math.floor(ms / 1000);
+            const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+            const ss = String(totalSec % 60).padStart(2, '0');
+            return `${mm}:${ss}`;
+        }
+
+        function renderDeviceList() {
+            deviceList.innerHTML = '';
+            for (const [id, data] of Object.entries(devices)) {
+                const li = document.createElement('li');
+                li.className = "bg-gray-700 p-2 rounded border border-gray-600 flex flex-col gap-2";
+                
+                // 상단: 이름 편집기, 타입, 아이콘 선택기
+                const topDiv = document.createElement('div');
+                topDiv.className = "flex justify-between items-center";
+                
+                const leftDiv = document.createElement('div');
+                leftDiv.className = "flex flex-col";
+
+                const leftTopRow = document.createElement('div');
+                leftTopRow.className = "flex items-center gap-1";
+                
+                // 이름 편집 input
+                const nameInput = document.createElement('input');
+                nameInput.type = "text";
+                nameInput.value = data.name;
+                nameInput.className = "w-20 bg-gray-900 text-blue-300 font-bold px-1 py-0.5 rounded border border-gray-500 outline-none focus:border-blue-400 text-sm";
+                nameInput.addEventListener('change', (e) => {
+                    devices[id].name = e.target.value;
+                    if (markers[id]) {
+                        markers[id].getPopup().setContent(`<b class="text-gray-900">${devices[id].name}</b><br><span class="text-gray-600">ID: ${id} | Type: ${data.type}</span>`);
+                    }
+                });
+                
+                const typeSpan = document.createElement('span');
+                typeSpan.className = "text-xs bg-gray-900 text-gray-300 px-1 py-0.5 rounded";
+                typeSpan.textContent = data.type;
+
+                // 아이콘 선택 Dropdown
+                const iconSelect = document.createElement('select');
+                iconSelect.className = "bg-gray-800 text-xs border border-gray-500 rounded p-1 ml-1 text-white outline-none focus:border-blue-500";
+                for (const [filename, label] of Object.entries(iconOptions)) {
+                    const opt = document.createElement('option');
+                    opt.value = filename;
+                    opt.textContent = label;
+                    if (data.icon === filename) opt.selected = true;
+                    iconSelect.appendChild(opt);
+                }
+
+                iconSelect.addEventListener('change', (e) => {
+                    const newFile = e.target.value;
+                    devices[id].icon = newFile;
+                    if (markers[id]) {
+                        markers[id].setIcon(getCustomIcon(newFile));
+                    }
+                });
+
+                leftTopRow.appendChild(nameInput);
+                leftTopRow.appendChild(typeSpan);
+                leftTopRow.appendChild(iconSelect);
+
+                const txGapDiv = document.createElement('div');
+                txGapDiv.className = "text-xs font-bold";
+                txGapDiv.style.color = "yellow";
+                const gapText = formatGap(data.txGapMs || 0);
+                txGapDiv.textContent = `TX 간격 ${gapText}`;
+
+                leftDiv.appendChild(leftTopRow);
+                leftDiv.appendChild(txGapDiv);
+                topDiv.appendChild(leftDiv);
+
+                // 하단: 좌표, 시간 (우측 정렬)
+                const bottomDiv = document.createElement('div');
+                bottomDiv.className = "text-right text-xs text-gray-300";
+                bottomDiv.innerHTML = `${data.lat.toFixed(5)}, ${data.lng.toFixed(5)} <span class="text-gray-400 ml-2">${data.time}</span>`;
+
+                li.appendChild(topDiv);
+                li.appendChild(bottomDiv);
+                deviceList.appendChild(li);
+            }
+        }
+
+        connectBtn.addEventListener('click', connectSerial);
+
+        // --- 5. My Location (Geolocation) ---
+        const myLocationBtn = document.getElementById('myLocationBtn');
+        let myLocationMarker = null;
+
+        myLocationBtn.addEventListener('click', () => {
+            if ("geolocation" in navigator) {
+                navigator.geolocation.getCurrentPosition(
+                    (position) => {
+                        const lat = position.coords.latitude;
+                        const lng = position.coords.longitude;
+                        const latLng = [lat, lng];
+
+                        // 내 기수 아이콘은 눈에 띄게 조금 크게 유지 (40px)
+                        const myRiderIcon = L.divIcon({
+                            className: 'custom-image-icon',
+                            html: `<img src="./my_rider.png" style="width: 40px; height: auto; filter: drop-shadow(2px 4px 6px rgba(0,0,0,0.7));" alt="my_rider" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=\\'http://www.w3.org/2000/svg\\' width=\\'40\\' height=\\'40\\'><circle cx=\\'20\\' cy=\\'20\\' r=\\'15\\' fill=\\'blue\\'/></svg>';" />`,
+                            iconSize: [40, 40],
+                            iconAnchor: [20, 20],
+                            popupAnchor: [0, -20]
+                        });
+
+                        if (myLocationMarker) {
+                            myLocationMarker.setLatLng(latLng);
+                        } else {
+                            myLocationMarker = L.marker(latLng, { icon: myRiderIcon }).addTo(map);
+                            myLocationMarker.bindPopup(`<b class="text-blue-600">내 위치 (My Rider)</b>`);
+                        }
+                        
+                        map.setView(latLng, 17); // 내 위치로 줌인
+                        logMsg("[SYSTEM] 내 위치(my_rider) 업데이트 완료!", "text-yellow-400");
+                    },
+                    (error) => {
+                        logMsg(`[ERROR] 위치 정보 가져오기 실패: ${error.message}`, "text-red-500");
+                    }
+                );
+            } else {
+                alert("이 브라우저에서는 위치 정보(Geolocation)를 지원하지 않습니다.");
+            }
+        });
+    </script>
+<script>window.parent.postMessage({ action: "ready" }, "*"); 
+ 
+window.console = new Proxy(console, {
+  get(target, prop) {
+    if (['log', 'warn', 'error'].includes(prop)) {
+      return new Proxy(target[prop], {
+        apply(fn, thisArg, args) {
+          fn.apply(thisArg, args);
+          window.parent.postMessage({ action: 'console', 
+            type: prop, 
+            args: args.map((arg) => {
+              try {
+                return JSON.stringify(arg).replace(/^["']|["']$/g, '');
+              } catch (e) {
+                return arg;
+              }
+            }) 
+          }, '*');
+        }
+      });
+    }
+    return target[prop];
+  }
+});
+</script></body>
+</html>
